@@ -15,6 +15,7 @@ import {
   buildOrgIndex,
   classifyCategories,
   matchOrg,
+  normalizeWords,
   type Category,
   type DocProvenance,
   type OrgIndex,
@@ -242,7 +243,12 @@ export async function classifyEmail(
     const orgs = ctx.orgIndex.orgs.map((o) => o.ref);
     const { relevant, orgName } = await llmConfirmAmbiguous(email.subject, email.textBody, orgs);
     if (relevant) {
-      const resolved = orgName ? orgs.find((o) => o.name === orgName) : null;
+      let resolved = orgName ? orgs.find((o) => o.name === orgName) : null;
+      // The model picks from the partner list and will happily choose a lookalike (a
+      // different Tanzanian girls' education NGO became "CORE Tanzania"). Only accept its
+      // pick when the org is actually named in the email; otherwise leave the org unset
+      // — a wrong govId is worse than a missing one (see matchOrg).
+      if (resolved && !normalizeWords(haystack).includes(normalizeWords(resolved.name))) resolved = null;
       return {
         ingest: true,
         orgGovId: resolved?.govId ?? null,
