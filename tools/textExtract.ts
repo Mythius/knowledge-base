@@ -11,6 +11,22 @@ export async function extractText(buffer: Buffer, fileType: string): Promise<str
     return buffer.toString("utf-8");
   }
 
+  try {
+    return await parseWithOfficeparser(buffer, fileType);
+  } catch (err) {
+    // officeparser unzips with fflate's async unzip, which inflates larger entries in a worker
+    // thread; under Bun that worker fails with "undefined is not an object (evaluating
+    // 'dat.length')" on some perfectly valid DOCX/XLSX/PPTX files. Re-packing the same files
+    // uncompressed (stored) avoids inflating in the worker entirely, so retry once that way.
+    const message = err instanceof Error ? err.message : String(err);
+    if (!/dat\.length/.test(message) || fileType === "PDF") throw err;
+    const { unzipSync, zipSync } = await import("fflate");
+    const stored = Buffer.from(zipSync(unzipSync(new Uint8Array(buffer)), { level: 0 }));
+    return parseWithOfficeparser(stored, fileType);
+  }
+}
+
+async function parseWithOfficeparser(buffer: Buffer, fileType: string): Promise<string> {
   const tmpPath = join(tmpdir(), `${crypto.randomUUID()}.${fileType.toLowerCase()}`);
   await writeFile(tmpPath, buffer);
   try {

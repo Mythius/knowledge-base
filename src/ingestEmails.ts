@@ -371,6 +371,23 @@ async function backfillAttachments(mailboxes: string[], days: number): Promise<v
 }
 
 /**
+ * Ingest the attachments of specific, already-known messages (e.g. to retry files that failed
+ * for a since-fixed reason). Same per-message behavior as the attachment backfill.
+ */
+async function ingestAttachmentsForMessages(messages: { mailbox: string; gmailId: string }[]): Promise<void> {
+  if (!INTERNAL_DOMAIN) throw new Error("GMAIL_INGEST_DOMAIN not set");
+  const stats: Stats = { created: 0, skipped: 0, failed: 0, needsReview: [], ...newAttachmentStats() };
+  const ctx = await buildClassifyContext();
+  const byMailbox = new Map<string, string[]>();
+  for (const m of messages) byMailbox.set(m.mailbox, [...(byMailbox.get(m.mailbox) ?? []), m.gmailId]);
+  for (const [mailbox, ids] of byMailbox) {
+    const excludedLabelIds = await findLabelIds(mailbox, EXCLUDE_LABELS);
+    await pMap(ids, CONCURRENCY, (gmailId) => ingestMessage(mailbox, gmailId, ctx, excludedLabelIds, stats, true));
+  }
+  logAttachmentStats(stats);
+}
+
+/**
  * One-off catch-up for Zoom meeting summaries already sitting in the mailboxes — incremental
  * sync only sees new mail. Doesn't touch the sync cursor; safe to re-run (deduped by subject).
  */
@@ -406,4 +423,4 @@ if (import.meta.main) {
     });
 }
 
-export { ingestEmails };
+export { ingestEmails, ingestAttachmentsForMessages };

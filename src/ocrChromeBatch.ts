@@ -187,7 +187,7 @@ async function ocrOneDocument(
  * base - same rawText/chunk/embed-queue flow as ingestFiles.ts. This takes over the
  * screen/keyboard briefly (~15-80s) per document since it drives a real, visible browser.
  */
-async function ocrChromeBatch(limit?: number): Promise<void> {
+async function ocrChromeBatch(limit?: number, attachmentsOnly = false): Promise<void> {
   const db = prisma as any;
   const docs = await db.knowledgeDocument.findMany({
     where: {
@@ -197,6 +197,8 @@ async function ocrChromeBatch(limit?: number): Promise<void> {
       // Chrome navigating straight to the Y: path, which rasterizing (a local, non-Chrome
       // file read) sidesteps entirely - worth another shot now.
       processingIssue: { in: ["NEEDS_OCR", "NEEDS_MANUAL_FIX"] },
+      // Email attachments only (rows with a fileHash), leaving the drive-file backlog alone.
+      ...(attachmentsOnly ? { fileHash: { not: null } } : {}),
     },
     select: { id: true, storageUrl: true, filename: true, fileHash: true },
     orderBy: { storageUrl: "asc" },
@@ -216,13 +218,13 @@ async function ocrChromeBatch(limit?: number): Promise<void> {
   );
 }
 
-// Usage: `bun src/ocrChromeBatch.ts [--limit N]`
+// Usage: `bun src/ocrChromeBatch.ts [--limit N] [--attachments-only]`
 if (import.meta.main) {
   const args = process.argv.slice(2);
   const limitIdx = args.indexOf("--limit");
   const limit = limitIdx !== -1 ? parseInt(args[limitIdx + 1], 10) : undefined;
 
-  ocrChromeBatch(limit)
+  ocrChromeBatch(limit, args.includes("--attachments-only"))
     .then(() => process.exit(0))
     .catch((err) => {
       console.error(err);
