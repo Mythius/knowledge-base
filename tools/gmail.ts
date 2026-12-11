@@ -60,6 +60,15 @@ export interface ParsedMessage {
   date: string;
   textBody: string;
   hasAttachment: boolean;
+  attachments: AttachmentRef[];
+}
+
+/** A named file part of a message; bytes are fetched on demand via getAttachment. */
+export interface AttachmentRef {
+  filename: string;
+  mimeType: string;
+  size: number;
+  attachmentId: string;
 }
 
 /** Thrown when a stored historyId has aged out of Gmail's retention window. */
@@ -94,30 +103,39 @@ function decodeBody(data: string | null | undefined): string {
  * (prefers text/plain, falls back to a stripped text/html) plus whether any part looks
  * like a real attachment (has a filename — inline images without one are ignored).
  */
-function extractBody(payload: gmail_v1.Schema$MessagePart | undefined): { text: string; hasAttachment: boolean } {
+function extractBody(payload: gmail_v1.Schema$MessagePart | undefined): { text: string; hasAttachment: boolean; attachments: AttachmentRef[] } {
   let plain: string | null = null;
   let html: string | null = null;
   let hasAttachment = false;
+  const attachments: AttachmentRef[] = [];
 
   function walk(part: gmail_v1.Schema$MessagePart | undefined): void {
     if (!part) return;
     if (part.filename) hasAttachment = true;
+    if (part.filename && part.body?.attachmentId) {
+      attachments.push({
+        filename: decodeHeaderValue(part.filename),
+        mimeType: part.mimeType ?? "",
+        size: part.body.size ?? 0,
+        attachmentId: part.body.attachmentId,
+      });
+    }
     if (part.mimeType === "text/plain" && plain === null) plain = decodeBody(part.body?.data);
     else if (part.mimeType === "text/html" && html === null) html = decodeBody(part.body?.data);
     for (const child of part.parts ?? []) walk(child);
   }
   walk(payload);
 
-  if (plain !== null) return { text: plain, hasAttachment };
+  if (plain !== null) return { text: plain, hasAttachment, attachments };
   if (html !== null) {
-    return { text: convert(html, { wordwrap: false }), hasAttachment };
+    return { text: convert(html, { wordwrap: false }), hasAttachment, attachments };
   }
-  return { text: "", hasAttachment };
+  return { text: "", hasAttachment, attachments };
 }
 
 function parseMessage(msg: gmail_v1.Schema$Message): ParsedMessage {
   const headers = msg.payload?.headers;
-  const { text, hasAttachment } = extractBody(msg.payload);
+  const { text, hasAttachment, attachments } = extractBody(msg.payload);
   return {
     gmailId: msg.id!,
     messageId: header(headers, "Message-ID"),
@@ -130,6 +148,7 @@ function parseMessage(msg: gmail_v1.Schema$Message): ParsedMessage {
     date: header(headers, "Date") || "",
     textBody: text,
     hasAttachment,
+    attachments,
   };
 }
 
@@ -180,6 +199,13 @@ export async function getMessageFull(mailbox: string, gmailId: string): Promise<
   const gmail = gmailClientFor(mailbox);
   const res = await gmail.users.messages.get({ userId: "me", id: gmailId, format: "full" });
   return parseMessage(res.data);
+}
+
+/** Raw bytes of one attachment (needs only the gmail.readonly scope already in use). */
+export async function getAttachment(mailbox: string, gmailId: string, attachmentId: string): Promise<Buffer> {
+  const gmail = gmailClientFor(mailbox);
+  const res = await gmail.users.messages.attachments.get({ userId: "me", messageId: gmailId, id: attachmentId });
+  return Buffer.from(res.data.data ?? "", "base64url");
 }
 
 /**

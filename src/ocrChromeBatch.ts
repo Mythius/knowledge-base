@@ -4,6 +4,9 @@ import { tmpdir } from "node:os";
 import { Queue } from "bullmq";
 import { prisma } from "../tools/prisma.ts";
 import { chunkText } from "../tools/VectorTable.ts";
+import { sensitiveTextReason } from "../tools/sensitiveContent.ts";
+import { createHash } from "crypto";
+import { existsSync } from "node:fs";
 
 const docQueue = new Queue("document-processing", {
   connection: {
@@ -12,6 +15,10 @@ const docQueue = new Queue("document-processing", {
   },
 });
 
+// Scanned email attachments are parked by the Linux ingest in GMAIL_INGEST_OCR_DIR as
+// <fileHash>.pdf. Copy that folder here (e.g. `scp -r ec2:<dir>/* <this dir>`) before running.
+const OCR_DIR = process.env.GMAIL_INGEST_OCR_DIR || "./uploads/needs-ocr";
+
 const PS_SCRIPT = join(import.meta.dir, "..", "tools", "chromeOcr.ps1");
 const RASTERIZE_SCRIPT = join(import.meta.dir, "..", "tools", "rasterizePdf.py");
 
@@ -19,6 +26,9 @@ interface Stats {
   fixed: number;
   failed: number;
   skippedForGood: number;
+  skippedMissing: number;
+  excluded: number;
+  duplicates: number;
 }
 
 // Some PDFs (seen from certain accounting-software exporters) draw every character as an
@@ -80,8 +90,22 @@ async function runChromeOcr(pdfPath: string, outFile: string): Promise<void> {
   }
 }
 
-async function ocrOneDocument(doc: { id: string; storageUrl: string; filename: string }, stats: Stats): Promise<void> {
+async function ocrOneDocument(
+  doc: { id: string; storageUrl: string; filename: string; fileHash: string | null },
+  stats: Stats,
+): Promise<void> {
   const db = prisma as any;
+  const isAttachment = !!doc.fileHash;
+  let sourcePath = doc.storageUrl;
+  if (isAttachment) {
+    sourcePath = join(OCR_DIR, `${doc.fileHash}.pdf`);
+    if (!existsSync(sourcePath)) {
+      // Not copied over yet — leave it NEEDS_OCR for a later run.
+      console.log(`[ocr] ${doc.filename}: ${sourcePath} not found, skipping`);
+      stats.skippedMissing++;
+      return;
+    }
+  }
   const workDir = await mkdtemp(join(tmpdir(), "chrome-ocr-"));
   const outFile = join(workDir, "output.txt");
 
@@ -89,15 +113,41 @@ async function ocrOneDocument(doc: { id: string; storageUrl: string; filename: s
     console.log(`[ocr] ${doc.filename}`);
 
     const rasterizedPath = join(workDir, "rasterized.pdf");
-    await rasterizePdf(doc.storageUrl, rasterizedPath);
+    await rasterizePdf(sourcePath, rasterizedPath);
     await runChromeOcr(rasterizedPath, outFile);
 
     const text = await readFile(outFile, "utf-8");
     if (!text.trim()) throw new Error("OCR produced empty text");
 
+    let textHash: string | undefined;
+    if (isAttachment) {
+      // Attachments were only screened by filename; the content is first readable now.
+      const sensitive = sensitiveTextReason(doc.filename, text);
+      if (sensitive) {
+        await db.knowledgeDocument.update({
+          where: { id: doc.id },
+          data: { status: "FAILED", errorMessage: `excluded: sensitive content (${sensitive})`, processingIssue: null, containsPii: true },
+        });
+        console.log(`[ocr] ${doc.filename} excluded: sensitive content (${sensitive})`);
+        stats.excluded++;
+        return;
+      }
+      textHash = createHash("sha256").update(text.toLowerCase().replace(/\s+/g, " ").trim()).digest("hex");
+      const sameText = await db.knowledgeDocument.findFirst({ where: { textHash, id: { not: doc.id } }, select: { id: true } });
+      if (sameText) {
+        await db.knowledgeDocument.update({
+          where: { id: doc.id },
+          data: { errorMessage: `duplicate of ${sameText.id} (same text after OCR)`, processingIssue: null },
+        });
+        console.log(`[ocr] ${doc.filename} is a duplicate of ${sameText.id}`);
+        stats.duplicates++;
+        return;
+      }
+    }
+
     await db.knowledgeDocument.update({
       where: { id: doc.id },
-      data: { rawText: text, status: "CHUNKING", errorMessage: null, processingIssue: null },
+      data: { rawText: text, status: "CHUNKING", errorMessage: null, processingIssue: null, ...(textHash ? { textHash } : {}) },
     });
 
     await db.knowledgeChunk.deleteMany({ where: { documentId: doc.id } });
@@ -107,7 +157,8 @@ async function ocrOneDocument(doc: { id: string; storageUrl: string; filename: s
     });
 
     await db.knowledgeDocument.update({ where: { id: doc.id }, data: { status: "READY" } });
-    await docQueue.add("embed-chunks", { documentId: doc.id });
+    // Embeddings are not used for email attachments (see CLAUDE.md).
+    if (!isAttachment) await docQueue.add("embed-chunks", { documentId: doc.id });
 
     console.log(`[ocr] fixed ${doc.filename} (${text.length} chars, ${textChunks.length} chunks)`);
     stats.fixed++;
@@ -147,20 +198,21 @@ async function ocrChromeBatch(limit?: number): Promise<void> {
       // file read) sidesteps entirely - worth another shot now.
       processingIssue: { in: ["NEEDS_OCR", "NEEDS_MANUAL_FIX"] },
     },
-    select: { id: true, storageUrl: true, filename: true },
+    select: { id: true, storageUrl: true, filename: true, fileHash: true },
     orderBy: { storageUrl: "asc" },
     ...(limit ? { take: limit } : {}),
   });
 
   console.log(`[ocr] ${docs.length} document(s) queued for Chrome OCR`);
-  const stats: Stats = { fixed: 0, failed: 0, skippedForGood: 0 };
+  const stats: Stats = { fixed: 0, failed: 0, skippedForGood: 0, skippedMissing: 0, excluded: 0, duplicates: 0 };
 
   for (const doc of docs) {
     await ocrOneDocument(doc, stats);
   }
 
   console.log(
-    `\n[ocr] done — fixed ${stats.fixed}, failed ${stats.failed} (${stats.skippedForGood} marked NEEDS_MANUAL_FIX and won't be retried)`,
+    `\n[ocr] done — fixed ${stats.fixed}, failed ${stats.failed} (${stats.skippedForGood} marked NEEDS_MANUAL_FIX and won't be retried), ` +
+      `${stats.skippedMissing} attachment file(s) not found in ${OCR_DIR}, ${stats.excluded} excluded (sensitive), ${stats.duplicates} duplicate(s)`,
   );
 }
 

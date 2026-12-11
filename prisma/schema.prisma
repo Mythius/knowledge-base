@@ -174,11 +174,42 @@ model KnowledgeDocument {
    */
   emailBody      String?
 
+  // ---------------------------------------------------------------------------
+  // Email attachments — set by src/ingestAttachments.ts. Null for everything else.
+  // ---------------------------------------------------------------------------
+
+  /** SHA-256 of the attachment's raw bytes. Unique: the same file on many emails is stored once. */
+  fileHash       String?  @unique
+  /** SHA-256 of whitespace/case-normalized extracted text — catches the same document re-saved with different bytes. */
+  textHash       String?
+  /** KnowledgeDocument id of the email this attachment was first seen on (plain id, no relation). */
+  parentEmailId  String?
+  /** Every email that carried this attachment, including the duplicates that were not stored again. */
+  sources        KnowledgeDocumentSource[]
+
+  @@index([textHash])
   @@index([orgGovId])
   @@index([fundingStatus])
   @@index([category], type: Gin)
   @@index([orgGovId, emailSentAt])
   @@index([emailThreadId])
+}
+
+/**
+ * One email that carried an attachment document; lets deduplicated attachments keep their full provenance.
+ */
+model KnowledgeDocumentSource {
+  id         String            @id @default(uuid())
+  documentId String
+  document   KnowledgeDocument @relation(fields: [documentId], references: [id])
+  mailbox    String
+  gmailId    String
+  filename   String
+  sentAt     DateTime?
+  createdAt  DateTime          @default(now())
+
+  @@unique([documentId, mailbox, gmailId, filename])
+  @@index([gmailId])
 }
 
 /**

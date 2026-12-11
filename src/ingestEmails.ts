@@ -12,7 +12,16 @@ import {
   zoomSummaryKey,
   type ClassifyContext,
 } from "../tools/emailClassify.ts";
-import { deriveEmailFields } from "../tools/emailParse.ts";
+import { deriveEmailFields, type EmailFields } from "../tools/emailParse.ts";
+import {
+  eligibleAttachments,
+  newAttachmentStats,
+  prepareAttachments,
+  saveAttachments,
+  type AttachmentContext,
+  type AttachmentStats,
+  type PreparedAttachment,
+} from "./ingestAttachments.ts";
 import {
   findLabelIds,
   getCurrentHistoryId,
@@ -54,7 +63,7 @@ async function pMap<T>(items: T[], concurrency: number, fn: (item: T) => Promise
   await Promise.all(workers);
 }
 
-interface Stats {
+interface Stats extends AttachmentStats {
   created: number;
   skipped: number;
   failed: number;
@@ -86,6 +95,12 @@ function formatRawText(msg: ParsedMessage): string {
   return `From: ${msg.from}\nTo: ${msg.to}\nCc: ${msg.cc}\nSubject: ${msg.subject}\nDate: ${msg.date}\n\n${msg.textBody}`;
 }
 
+/** Thread/sender fields an attachment document shares with its email (everything except the body). */
+function threadFieldsOf(fields: EmailFields): AttachmentContext["threadFields"] {
+  const { emailBody: _body, ...rest } = fields;
+  return rest;
+}
+
 function parseHeaderDate(date: string): Date | null {
   const parsed = new Date(date);
   return isNaN(parsed.getTime()) ? null : parsed;
@@ -102,6 +117,8 @@ async function ingestMessage(
   ctx: ClassifyContext,
   excludedLabelIds: Set<string>,
   stats: Stats,
+  /** Backfill mode: for emails already stored, ingest only their attachments instead of skipping. */
+  attachmentsOnly = false,
 ): Promise<void> {
   const db = prisma as any;
   try {
@@ -118,13 +135,47 @@ async function ingestMessage(
     // keyed on the meeting's dated title instead — later copies hit the existing check below.
     const fingerprint = zoomSummary ? zoomSummaryKey(msg) : msg.messageId || fallbackFingerprint(msg);
 
-    const existing = await db.knowledgeDocument.findFirst({ where: { emailMessageId: fingerprint }, select: { id: true } });
+    const existing = await db.knowledgeDocument.findFirst({
+      where: { emailMessageId: fingerprint },
+      select: { id: true, orgGovId: true, orgName: true, category: true, docProvenance: true, emailSentAt: true, documentDate: true },
+    });
     if (existing) {
+      if (attachmentsOnly && !zoomSummary && eligibleAttachments(msg).length) {
+        const prepared = await prepareAttachments(mailbox, msg, existing.emailSentAt ?? parseHeaderDate(msg.date), stats);
+        await saveAttachments(
+          prepared,
+          {
+            mailbox,
+            msg,
+            parentEmailId: existing.id,
+            orgGovId: existing.orgGovId,
+            orgName: existing.orgName,
+            categories: existing.category,
+            docProvenance: existing.docProvenance,
+            documentDate: existing.documentDate,
+            sentAt: existing.emailSentAt ?? parseHeaderDate(msg.date),
+            threadFields: threadFieldsOf(deriveEmailFields(msg, INTERNAL_DOMAIN)),
+          },
+          stats,
+        );
+      }
       stats.skipped++;
       return;
     }
 
-    const classification = zoomSummary ? await classifyMeetingSummary(msg, ctx) : await classifyEmail(msg, ctx);
+    let classification = zoomSummary ? await classifyMeetingSummary(msg, ctx) : await classifyEmail(msg, ctx);
+
+    // A "see attached" email has too little text to classify, but its attachment may be
+    // exactly the relevant content — so classify on the email plus the attachment text.
+    let prepared: PreparedAttachment[] | null = null;
+    if (!classification.ingest && !zoomSummary && msg.textBody.trim().length < 200 && eligibleAttachments(msg).length) {
+      prepared = await prepareAttachments(mailbox, msg, parseHeaderDate(msg.date), stats);
+      if (prepared.length) {
+        const attachmentText = prepared.map((p) => `${p.ref.filename}\n${p.text.slice(0, 3000)}`).join("\n\n");
+        classification = await classifyEmail({ ...msg, textBody: `${msg.textBody}\n\n${attachmentText}` }, ctx);
+      }
+    }
+
     if (!classification.ingest) {
       // "See attached" emails with thin bodies fail text classification but are plausibly
       // exactly the financial/report content this pipeline is for — flag for a human look.
@@ -160,6 +211,27 @@ async function ingestMessage(
     await db.knowledgeDocument.update({ where: { id: created.id }, data: { status: "READY" } });
     await docQueue.add("embed-chunks", { documentId: created.id });
 
+    if (!zoomSummary && eligibleAttachments(msg).length) {
+      const sentAt = emailFields.emailSentAt ?? parseHeaderDate(msg.date);
+      prepared ??= await prepareAttachments(mailbox, msg, sentAt, stats);
+      await saveAttachments(
+        prepared,
+        {
+          mailbox,
+          msg,
+          parentEmailId: created.id,
+          orgGovId: classification.orgGovId,
+          orgName: classification.orgName,
+          categories: classification.categories,
+          docProvenance: classification.docProvenance,
+          documentDate: parseHeaderDate(msg.date),
+          sentAt,
+          threadFields: threadFieldsOf(emailFields),
+        },
+        stats,
+      );
+    }
+
     console.log(`[ingest-emails] ${mailbox}: created document for "${msg.subject}" (${classification.orgName ?? "no org"})`);
     stats.created++;
   } catch (err: any) {
@@ -181,11 +253,17 @@ async function ingestMessage(
   }
 }
 
-async function processIds(mailbox: string, ids: AsyncGenerator<string>, ctx: ClassifyContext, stats: Stats): Promise<void> {
+async function processIds(
+  mailbox: string,
+  ids: AsyncGenerator<string>,
+  ctx: ClassifyContext,
+  stats: Stats,
+  attachmentsOnly = false,
+): Promise<void> {
   const excludedLabelIds = await findLabelIds(mailbox, EXCLUDE_LABELS);
   const gmailIds: string[] = [];
   for await (const id of ids) gmailIds.push(id);
-  await pMap(gmailIds, CONCURRENCY, (gmailId) => ingestMessage(mailbox, gmailId, ctx, excludedLabelIds, stats));
+  await pMap(gmailIds, CONCURRENCY, (gmailId) => ingestMessage(mailbox, gmailId, ctx, excludedLabelIds, stats, attachmentsOnly));
 }
 
 async function fullBackfill(mailbox: string, since: Date, ctx: ClassifyContext, stats: Stats): Promise<void> {
@@ -242,7 +320,7 @@ async function ingestEmails(mailboxes: string[]): Promise<void> {
   if (!mailboxes.length) throw new Error("No mailboxes configured — set GMAIL_INGEST_MAILBOXES");
   if (!INTERNAL_DOMAIN) throw new Error("GMAIL_INGEST_DOMAIN not set");
 
-  const stats: Stats = { created: 0, skipped: 0, failed: 0, needsReview: [] };
+  const stats: Stats = { created: 0, skipped: 0, failed: 0, needsReview: [], ...newAttachmentStats() };
   const ctx = await buildClassifyContext();
   console.log(`[ingest-emails] loaded ${ctx.orgIndex.orgs.length} orgs, ${ctx.domainMap.size} domain mappings`);
 
@@ -259,10 +337,37 @@ async function ingestEmails(mailboxes: string[]): Promise<void> {
   );
 
   console.log(`\n[ingest-emails] done — created ${stats.created}, skipped ${stats.skipped}, failed ${stats.failed}`);
+  logAttachmentStats(stats);
   if (stats.needsReview.length) {
     console.log(`[ingest-emails] ${stats.needsReview.length} message(s) skipped but look attachment-heavy — review manually:`);
     for (const m of stats.needsReview) console.log(`  - ${m.gmailId}: ${m.subject}`);
   }
+}
+
+function logAttachmentStats(stats: Stats): void {
+  console.log(
+    `[ingest-emails] attachments — created ${stats.attachmentsCreated}, scanned (waiting for OCR) ${stats.attachmentsNeedOcr}, ` +
+      `duplicates ${stats.attachmentsDeduped}, excluded ${stats.attachmentsExcluded} (sensitive), failed ${stats.attachmentsFailed}`,
+  );
+}
+
+/**
+ * One-off catch-up for attachments on mail that is already ingested (incremental sync only
+ * sees new mail, and previously ignored attachments entirely). Also picks up "see attached"
+ * emails that were skipped as too thin to classify. Doesn't touch the sync cursor; safe to
+ * re-run — identical files are deduplicated by hash.
+ */
+async function backfillAttachments(mailboxes: string[], days: number): Promise<void> {
+  if (!mailboxes.length) throw new Error("No mailboxes configured — set GMAIL_INGEST_MAILBOXES");
+  if (!INTERNAL_DOMAIN) throw new Error("GMAIL_INGEST_DOMAIN not set");
+  const stats: Stats = { created: 0, skipped: 0, failed: 0, needsReview: [], ...newAttachmentStats() };
+  const ctx = await buildClassifyContext();
+  const since = new Date(Date.now() - days * 24 * 60 * 60 * 1000);
+  for (const mailbox of mailboxes) {
+    await processIds(mailbox, listAllMessageIds(mailbox, since, "has:attachment"), ctx, stats, true);
+  }
+  console.log(`\n[ingest-emails] attachment backfill done — new emails ${stats.created}, skipped ${stats.skipped}, failed ${stats.failed}`);
+  logAttachmentStats(stats);
 }
 
 /**
@@ -271,7 +376,7 @@ async function ingestEmails(mailboxes: string[]): Promise<void> {
  */
 async function backfillZoomSummaries(mailboxes: string[], days: number): Promise<void> {
   if (!mailboxes.length) throw new Error("No mailboxes configured — set GMAIL_INGEST_MAILBOXES");
-  const stats: Stats = { created: 0, skipped: 0, failed: 0, needsReview: [] };
+  const stats: Stats = { created: 0, skipped: 0, failed: 0, needsReview: [], ...newAttachmentStats() };
   const ctx = await buildClassifyContext();
   const since = new Date(Date.now() - days * 24 * 60 * 60 * 1000);
   for (const mailbox of mailboxes) {
@@ -283,12 +388,16 @@ async function backfillZoomSummaries(mailboxes: string[], days: number): Promise
 
 // Usage: `bun src/ingestEmails.ts`, configured via GMAIL_INGEST_MAILBOXES / GMAIL_INGEST_DOMAIN
 //        `bun src/ingestEmails.ts --zoom-backfill [days]` to pick up past Zoom meeting summaries
+//        `bun src/ingestEmails.ts --attachment-backfill [days]` to ingest attachments of past emails
 if (import.meta.main) {
   const zoomIdx = process.argv.indexOf("--zoom-backfill");
+  const attIdx = process.argv.indexOf("--attachment-backfill");
   const run =
-    zoomIdx >= 0
-      ? backfillZoomSummaries(MAILBOXES, parseInt(process.argv[zoomIdx + 1] ?? "", 10) || BACKFILL_DAYS)
-      : ingestEmails(MAILBOXES);
+    attIdx >= 0
+      ? backfillAttachments(MAILBOXES, parseInt(process.argv[attIdx + 1] ?? "", 10) || BACKFILL_DAYS)
+      : zoomIdx >= 0
+        ? backfillZoomSummaries(MAILBOXES, parseInt(process.argv[zoomIdx + 1] ?? "", 10) || BACKFILL_DAYS)
+        : ingestEmails(MAILBOXES);
   run
     .then(() => process.exit(0))
     .catch((err) => {

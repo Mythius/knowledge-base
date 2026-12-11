@@ -51,6 +51,16 @@ Sessions are stored in Redis. The middleware attaches the session to context —
 
 For local dev: set both to `ollama` / `local`. Ollama runs on a Windows machine at `OLLAMA_BASE_URL=http://10.0.0.171:11434` with `rjmalagon/gte-qwen2-1.5b-instruct-embed-f16` already pulled. Local files go to `./uploads/knowledge/`.
 
+## Embeddings are not used
+
+**We do not use the embedding / vector-search feature.** Don't add embedding steps to new ingest paths. Email attachment ingest ([src/ingestAttachments.ts](src/ingestAttachments.ts)) hard-codes this: chunks are written (and are full-text searchable via `searchVector`) but never queued for `embed-chunks`. The older paths (files, emails, Google Docs) still queue it, and the `embed-chunks` worker and `EMBEDDING_PROVIDER` remain for now.
+
+## Email attachments
+
+Attachments (PDF/DOCX/PPTX/XLSX/MD, up to `GMAIL_INGEST_ATTACHMENT_MAX_MB`, default 25) of relevant emails become their own `KnowledgeDocument`. Dedup is by `fileHash` (SHA-256 of bytes, unique) then `textHash` (normalized text); every email that carried a file is kept in `KnowledgeDocumentSource`. Different versions of a document are kept as separate documents. "See attached" emails with thin bodies are classified on the email plus attachment text. `bun src/ingestEmails.ts --attachment-backfill [days]` catches up past mail. Deploy the schema change (`db push`) before running the backfill.
+
+**Scanned PDFs (periodic OCR).** The Linux box can't OCR. A scanned attachment on a relevant email is saved to `GMAIL_INGEST_OCR_DIR` (default `./uploads/needs-ocr`, must be a persistent volume on the server) as `<fileHash>.pdf`, with a `FAILED`/`NEEDS_OCR` row that already carries the email's org and metadata. Every so often: copy that folder to this Windows machine's `GMAIL_INGEST_OCR_DIR` (e.g. `scp -r ec2:<dir>/. ./uploads/needs-ocr/`) and run `bun src/ocrChromeBatch.ts`. For attachment rows it finds the file by hash, screens the OCR text for sensitive content, skips duplicates by text hash, and never queues embedding. Rows whose file hasn't been copied yet stay `NEEDS_OCR`. Only PDFs are handled; scanned images (jpg/png) are not ingested.
+
 ## Running
 
 ```bash
