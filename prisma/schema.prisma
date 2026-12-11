@@ -93,28 +93,42 @@ model KnowledgeDocument {
   // nullable/defaulted so absence just means "not determined," never "not applicable."
   // ---------------------------------------------------------------------------
 
-  /** EIN/governmentId matching cg_data_requests' Organization.govId, when resolved. */
+  /**
+   * EIN/governmentId matching cg_data_requests' Organization.govId, when resolved.
+   */
   orgGovId String?
-  /** Canonical org name when orgGovId resolved; otherwise the best-effort raw folder name. */
+  /**
+   * Canonical org name when orgGovId resolved; otherwise the best-effort raw folder name.
+   */
   orgName  String?
 
   fundingStatus FundingStatus?
 
-  /** Best-effort year the document covers (report/fiscal/filing year) — NOT ingestion date. */
+  /**
+   * Best-effort year the document covers (report/fiscal/filing year) — NOT ingestion date.
+   */
   documentYear Int?
-  /** Precise covered date, when derivable (e.g. a YYMMDD-prefixed internal memo filename). */
+  /**
+   * Precise covered date, when derivable (e.g. a YYMMDD-prefixed internal memo filename).
+   */
   documentDate DateTime? @db.Date
 
-  /** Multi-value tags from a fixed vocabulary — see CATEGORY_VALUES in tools/documentMetadata.ts. */
+  /**
+   * Multi-value tags from a fixed vocabulary — see CATEGORY_VALUES in tools/documentMetadata.ts.
+   */
   category String[] @default([])
 
-  /** ISO 639-1 code (en, es, fr, rw, sw, ...) guessed from filename/content. */
+  /**
+   * ISO 639-1 code (en, es, fr, rw, sw, ...) guessed from filename/content.
+   */
   language String?
 
   docProvenance DocProvenance?
 
-  /** Blank/empty form or template, as opposed to a filled-in record. */
-  isTemplate Boolean @default(false)
+  /**
+   * Blank/empty form or template, as opposed to a filled-in record.
+   */
+  isTemplate  Boolean @default(false)
   /**
    * Heuristic flag: filename/path suggests an individually-identifiable beneficiary
    * record (a named student's assessment, application, or interview), not a general
@@ -139,17 +153,25 @@ model KnowledgeDocument {
   // null for non-email documents. rawText still holds the full original message.
   // ---------------------------------------------------------------------------
 
-  /** Root Message-ID of the conversation (References/In-Reply-To) — mailbox-independent, unlike Gmail's threadId. */
+  /**
+   * Root Message-ID of the conversation (References/In-Reply-To) — mailbox-independent, unlike Gmail's threadId.
+   */
   emailThreadId  String?
-  /** Normalized subject (Re:/Fwd: stripped, lowercased) — thread grouping fallback when emailThreadId is null. */
+  /**
+   * Normalized subject (Re:/Fwd: stripped, lowercased) — thread grouping fallback when emailThreadId is null.
+   */
   emailThreadKey String?
   emailFrom      String?
   emailTo        String?
   emailCc        String?
-  /** Full send timestamp (documentDate is day-only) — orders messages within a thread. */
+  /**
+   * Full send timestamp (documentDate is day-only) — orders messages within a thread.
+   */
   emailSentAt    DateTime?
   emailDirection EmailDirection?
-  /** Only the text new in this message: quoted reply history, ">" lines and signatures removed. */
+  /**
+   * Only the text new in this message: quoted reply history, ">" lines and signatures removed.
+   */
   emailBody      String?
 
   @@index([orgGovId])
@@ -159,7 +181,9 @@ model KnowledgeDocument {
   @@index([emailThreadId])
 }
 
-/** Per-mailbox Gmail incremental-sync cursor for src/ingestEmails.ts. */
+/**
+ * Per-mailbox Gmail incremental-sync cursor for src/ingestEmails.ts.
+ */
 model EmailSyncState {
   mailbox      String    @id
   historyId    String?
@@ -201,4 +225,65 @@ model KnowledgeChunk {
 
   @@index([documentId])
   @@index([searchVector], type: Gin)
+}
+
+// ---------------------------------------------------------------------------
+// MCP tool-call audit log — written by cg-mcp and cg-external-mcp (src/toolLog.js in
+// each), one row per tools/call. Those servers insert with raw pg, not Prisma, so every
+// column they write must stay in sync with their INSERT statement.
+// ---------------------------------------------------------------------------
+
+enum MCPToolCallStatus {
+  SUCCESS    // handler returned a normal result
+  TOOL_ERROR // handler returned { isError: true } (e.g. bad input, DR 403)
+  EXCEPTION  // handler threw; the client got a JSON-RPC/tool error
+}
+
+model MCPToolCallHistory {
+  id               String            @id @default(uuid())
+  /// Which MCP server handled the call: "cg-mcp" | "cg-external-mcp"
+  server           String
+  toolName         String
+  /// Tool input as sent by the client. Oversized inputs are replaced by
+  /// { _truncated: true, _chars, preview }.
+  arguments        Json?
+  status           MCPToolCallStatus
+  /// isError result text or exception message (capped)
+  errorMessage     String?
+  /// Total characters of text content returned — the result itself isn't stored
+  /// (it can be huge and contains org/email/PII content).
+  resultChars      Int?
+  durationMs       Int
+  calledAt         DateTime          @default(now())
+
+  // --- who ---------------------------------------------------------------
+  /// Signed-in person's email (CAS board login / partner Google login). Null for
+  /// cg-mcp static API tokens, which identify a workspace connection, not a person.
+  userEmail        String?
+  userName         String?
+  /// OAuth client id, or "static:<tokenId>" for cg-mcp static tokens
+  authClientId     String?
+  /// cg-mcp: STAFF_TOKEN | BOARD; cg-external-mcp: PARTNER | PROSPECT
+  userTier         String?
+  /// cg-external-mcp partner's data-requests role (PARTNER_ADMIN, ...)
+  userRole         String?
+  /// cg-external-mcp partner's data-requests Organization.id (a uuid, not an EIN)
+  drOrganizationId String?
+
+  // --- what about --------------------------------------------------------
+  /// EIN the call targeted (cg-mcp's governmentId argument); same key as
+  /// KnowledgeDocument.orgGovId
+  orgGovId         String?
+
+  // --- request -----------------------------------------------------------
+  /// JSON-RPC request id
+  requestId        String?
+  userAgent        String?
+
+  @@index([calledAt])
+  @@index([server, calledAt])
+  @@index([toolName, calledAt])
+  @@index([userEmail, calledAt])
+  @@index([orgGovId, calledAt])
+  @@index([drOrganizationId, calledAt])
 }
