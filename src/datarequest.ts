@@ -3,6 +3,7 @@ import { prisma } from "../tools/prisma.ts";
 import { chunkText } from "../tools/VectorTable.ts";
 import { buildOrgIndex, deriveDocumentMetadata, toPrismaDate } from "../tools/documentMetadata.ts";
 
+import { requireRedis } from "../tools/requireRedis.ts";
 const docQueue = new Queue("document-processing", {
     connection: {
         host: process.env.REDIS_HOST || "localhost",
@@ -154,6 +155,7 @@ async function queueDataRequestDocs(): Promise<void> {
 
 // Allow running standalone: `bun src/datarequest.ts`
 if (import.meta.main) {
+    await requireRedis();
     queueDataRequestDocs()
         .then(() => process.exit(0))
         .catch((err) => {

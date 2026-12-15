@@ -8,6 +8,7 @@ import { sensitiveTextReason } from "../tools/sensitiveContent.ts";
 import { createHash } from "crypto";
 import { existsSync } from "node:fs";
 
+import { requireRedis } from "../tools/requireRedis.ts";
 const docQueue = new Queue("document-processing", {
   connection: {
     host: process.env.REDIS_HOST || "localhost",
@@ -223,6 +224,8 @@ if (import.meta.main) {
   const args = process.argv.slice(2);
   const limitIdx = args.indexOf("--limit");
   const limit = limitIdx !== -1 ? parseInt(args[limitIdx + 1], 10) : undefined;
+
+  await requireRedis();
 
   ocrChromeBatch(limit, args.includes("--attachments-only"))
     .then(() => process.exit(0))

@@ -33,6 +33,7 @@ import {
   type ParsedMessage,
 } from "../tools/gmail.ts";
 
+import { requireRedis } from "../tools/requireRedis.ts";
 const docQueue = new Queue("document-processing", {
   connection: {
     host: process.env.REDIS_HOST || "localhost",
@@ -407,6 +408,7 @@ async function backfillZoomSummaries(mailboxes: string[], days: number): Promise
 //        `bun src/ingestEmails.ts --zoom-backfill [days]` to pick up past Zoom meeting summaries
 //        `bun src/ingestEmails.ts --attachment-backfill [days]` to ingest attachments of past emails
 if (import.meta.main) {
+  await requireRedis();
   const zoomIdx = process.argv.indexOf("--zoom-backfill");
   const attIdx = process.argv.indexOf("--attachment-backfill");
   const run =

@@ -246,7 +246,7 @@ function extractDateFromFilename(filename: string): string | null {
   return `${year}-${mm}-${dd}`;
 }
 
-function extractYearFromFilename(filename: string): number | null {
+export function extractYearFromFilename(filename: string): number | null {
   const m = filename.match(/\b(19|20)\d{2}\b/);
   return m ? parseInt(m[0], 10) : null;
 }
@@ -276,6 +276,16 @@ export function classifyProcessingIssue(status: string, errorMessage: string | n
  */
 export function toPrismaDate(documentDate: string | null): Date | null {
   return documentDate ? new Date(documentDate) : null;
+}
+
+/**
+ * Year + categories for an email attachment. The email path can't use deriveDocumentMetadata
+ * (its storageUrl is gmail://..., no folder signal), so classify on the filename alone and
+ * union with the categories the parent email already carries (CORRESPONDENCE etc.).
+ */
+export function attachmentMetadata(filename: string, emailCategories: string[]): { documentYear: number | null; category: string[] } {
+  const category = [...new Set([...emailCategories, ...classifyCategories(filename.toLowerCase())])];
+  return { documentYear: extractYearFromFilename(filename), category };
 }
 
 // ── Main entry point ─────────────────────────────────────────────────────

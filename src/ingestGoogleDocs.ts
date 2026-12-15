@@ -14,6 +14,7 @@ import { splitByOrgHeadings, type SectionOrg } from "../tools/orgSections.ts";
 import { sensitiveDocumentReason } from "../tools/sensitiveContent.ts";
 import { getOrgs } from "./datarequest.ts";
 
+import { requireRedis } from "../tools/requireRedis.ts";
 const docQueue = new Queue("document-processing", {
   connection: {
     host: process.env.REDIS_HOST || "localhost",
@@ -226,6 +227,7 @@ if (import.meta.main) {
   }
 
   (async () => {
+    if (!dryRun) await requireRedis();
     let urls = args.filter((a) => !a.startsWith("--"));
     if (!urls.length) {
       urls = await ingestedGoogleDocUrls();

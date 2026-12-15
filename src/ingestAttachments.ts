@@ -24,6 +24,7 @@ import { mkdir } from "node:fs/promises";
 import { prisma } from "../tools/prisma.ts";
 import { chunkText } from "../tools/VectorTable.ts";
 import { extractText } from "../tools/textExtract.ts";
+import { attachmentMetadata } from "../tools/documentMetadata.ts";
 import { sensitiveFileReason, sensitiveTextReason } from "../tools/sensitiveContent.ts";
 import { getAttachment, type AttachmentRef, type ParsedMessage } from "../tools/gmail.ts";
 
@@ -197,7 +198,7 @@ async function saveForOcr(att: PreparedAttachment, ctx: AttachmentContext, stats
         orgGovId: ctx.orgGovId,
         orgName: ctx.orgName,
         documentDate: ctx.documentDate,
-        category: ctx.categories,
+        ...attachmentMetadata(att.ref.filename, ctx.categories),
         language: "en",
         docProvenance: ctx.docProvenance,
         fileHash: att.fileHash,
@@ -255,7 +256,7 @@ export async function saveAttachments(
             orgGovId: ctx.orgGovId,
             orgName: ctx.orgName,
             documentDate: ctx.documentDate,
-            category: ctx.categories,
+            ...attachmentMetadata(att.ref.filename, ctx.categories),
             language: "en",
             docProvenance: ctx.docProvenance,
             fileHash: att.fileHash,

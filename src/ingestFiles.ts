@@ -9,6 +9,7 @@ import { compressVideo } from "../tools/videoCompress.ts";
 import { buildOrgIndex, classifyProcessingIssue, deriveDocumentMetadata, toPrismaDate, type OrgIndex } from "../tools/documentMetadata.ts";
 import { sensitiveFileReason, sensitiveTextReason } from "../tools/sensitiveContent.ts";
 import { getOrgs } from "./datarequest.ts";
+import { requireRedis } from "../tools/requireRedis.ts";
 
 const docQueue = new Queue("document-processing", {
   connection: {
@@ -48,6 +49,8 @@ const FINANCE_EXTS = [".pdf", ".xlsx"];
 
 const DEFAULT_ROOTS: Root[] = [
   { path: "Y:\\Shared\\CG\\04_Grant_Organizations\\1 Funded Orgs" },
+  { path: "Y:\\Shared\\CG\\04_Grant_Organizations\\2 Org Search\\4 In Contact" },
+  { path: "Y:\\Shared\\CG\\03_Research\\00_CG_Knowledge_Base" },
   { path: "Y:\\Shared\\CG\\02_Audio_Visual_and_Web\\Trip Media" },
   { path: "Y:\\Shared\\CG\\05_Travel\\Trips" },
   { path: `${FINANCE}\\6_Tax\\Filings\\All_990s`, exts: FINANCE_EXTS },
@@ -329,6 +332,8 @@ async function ingestFiles(roots: Root[]): Promise<void> {
 // Usage: `bun src/ingestFiles.ts [rootDir ...]`
 if (import.meta.main) {
   const roots = process.argv.slice(2);
+
+  await requireRedis();
 
   ingestFiles(roots.length ? roots.map((path) => ({ path })) : DEFAULT_ROOTS)
     .then(() => process.exit(0))
